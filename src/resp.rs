@@ -109,3 +109,115 @@ fn write_value(value: &Value, out: &mut Vec<u8>) {
         }
     }
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bulk(s: &str) -> Value {
+        Value::BulkString(Some(s.as_bytes().to_vec()))
+    }
+
+    #[test]
+    fn parses_each_type() {
+        let cases = [
+            (&b"+OK\r\n"[..], Value::SimpleString("OK".into())),
+            (b"-ERR bad\r\n", Value::Error("ERR bad".into())),
+            (b":-42\r\n", Value::Integer(-42)),
+            (b"$5\r\nhello\r\n", bulk("hello")),
+            (b"$0\r\n\r\n", bulk("")),
+            (b"$-1\r\n", Value::BulkString(None)),
+            (b"*0\r\n", Value::Array(vec![])),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(parse(input).unwrap(), Some((expected, input.len())));
+        }
+    }
+
+    #[test]
+    fn parses_a_real_command() {
+        let input = b"*2\r\n$4\r\nECHO\r\n$5\r\nhello\r\n";
+        let expected = Value::Array(vec![bulk("ECHO"), bulk("hello")]);
+        assert_eq!(parse(input).unwrap(), Some((expected, input.len())));
+    }
+
+    #[test]
+    fn parses_nested_arrays() {
+        let input = b"*2\r\n:1\r\n*1\r\n+hi\r\n";
+        let expected = Value::Array(vec![
+            Value::Integer(1),
+            Value::Array(vec![Value::SimpleString("hi".into())]),
+        ]);
+        assert_eq!(parse(input).unwrap(), Some((expected, input.len())));
+    }
+
+    #[test]
+    fn bulk_string_can_contain_crlf() {
+        let input = b"$4\r\na\r\nb\r\n";
+        assert_eq!(parse(input).unwrap(), Some((bulk("a\r\nb"), input.len())));
+    }
+
+    #[test]
+    fn incomplete_input_returns_none_at_every_cut() {
+        let input = b"*2\r\n$4\r\nECHO\r\n$5\r\nhello\r\n";
+        for cut in 0..input.len() {
+            assert_eq!(parse(&input[..cut]).unwrap(), None, "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn reports_only_the_bytes_of_the_first_message() {
+        let input = b"+A\r\n+B\r\n";
+        let (first, used) = parse(input).unwrap().unwrap();
+        assert_eq!(first, Value::SimpleString("A".into()));
+        assert_eq!(used, 4);
+        assert_eq!(
+            parse(&input[used..]).unwrap(),
+            Some((Value::SimpleString("B".into()), 4))
+        );
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        for input in [
+            &b"?x\r\n"[..],
+            b":abc\r\n",
+            b"$-5\r\n",
+            b"$3\r\nabcXY",
+            b"*-3\r\n",
+            b"\r\n+OK\r\n",
+        ] {
+            assert!(
+                parse(input).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(input)
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_deep_nesting_instead_of_crashing() {
+        let input = b"*1\r\n".repeat(100_000);
+        assert!(parse(&input).is_err());
+    }
+
+    #[test]
+    fn serialize_then_parse_gives_the_same_value() {
+        let value = Value::Array(vec![
+            Value::SimpleString("OK".into()),
+            Value::Error("ERR x".into()),
+            Value::Integer(7),
+            bulk("a\r\nb"),
+            Value::BulkString(None),
+            Value::Array(vec![bulk("nested")]),
+        ]);
+        let bytes = serialize(&value);
+        assert_eq!(parse(&bytes).unwrap(), Some((value, bytes.len())));
+    }
+
+    #[test]
+    fn serializes_exact_bytes() {
+        assert_eq!(serialize(&Value::SimpleString("PONG".into())), b"+PONG\r\n");
+        assert_eq!(serialize(&bulk("hello")), b"$5\r\nhello\r\n");
+        assert_eq!(serialize(&Value::BulkString(None)), b"$-1\r\n");
+    }
+}
