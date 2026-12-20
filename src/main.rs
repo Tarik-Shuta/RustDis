@@ -1,21 +1,33 @@
-use std::io::{Read, Write};
-use std::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tracing::{error, info};
 
-fn main() -> anyhow::Result<()> {
-    let listener = TcpListener::bind("127.0.0.1:6380")?;
-    println!("listening on 6380");
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt::init();
 
-    for stream in listener.incoming() {
-        let mut stream = stream?;
+    let listener = TcpListener::bind("127.0.0.1:6380").await?;
+    info!("listening on 127.0.0.1:6380");
 
-        let mut buf = [0u8; 512];
-        loop {
-            let n = stream.read(&mut buf)?;
-            if n == 0 {
-                break;
+    loop {
+        let (socket, addr) = listener.accept().await?;
+        info!("client connected from {addr}");
+
+        tokio::spawn(async move {
+            if let Err(e) = handle_client(socket).await {
+                error!("error with {addr}: {e}");
             }
-            stream.write_all(b"+PONG\r\n")?;
-        }
+            info!("client {addr} disconnected");
+        });
     }
-    Ok(())
+}
+async fn handle_client(mut socket: TcpStream) -> anyhow::Result<()> {
+    let mut buf = [0u8; 512];
+    loop {
+        let n = socket.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        socket.write_all(b"+PONG\r\n").await?;
+    }
 }
