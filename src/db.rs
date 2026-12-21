@@ -1,6 +1,25 @@
-use std::collections::{BTreeSet, HashMap};
+mod list;
+
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use anyhow::{Result, bail};
+
+pub use list::End;
+
+const WRONG_TYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
+
+/// Reads a whole number written the normal way, so not `+5`, `007` or ` 5`. Same rules as Redis.
+pub fn parse_integer(text: &[u8]) -> Result<i64> {
+    let number = std::str::from_utf8(text)
+        .ok()
+        .and_then(|text| text.parse::<i64>().ok());
+    match number {
+        Some(number) if number.to_string().as_bytes() == text => Ok(number),
+        _ => bail!("ERR value is not an integer or out of range"),
+    }
+}
 
 /// The in-memory database. Cloning it is cheap: every clone points to the same data.
 #[derive(Clone, Default)]
@@ -8,13 +27,36 @@ pub struct Db {
     store: Arc<Mutex<Store>>,
 }
 
+/// The kinds of value a key can hold.
+enum Data {
+    String(Vec<u8>),
+    List(VecDeque<Vec<u8>>),
+}
+
+impl Data {
+    fn as_string(&mut self) -> Result<&mut Vec<u8>> {
+        match self {
+            Data::String(value) => Ok(value),
+            _ => bail!(WRONG_TYPE),
+        }
+    }
+
+    fn as_list(&mut self) -> Result<&mut VecDeque<Vec<u8>>> {
+        match self {
+            Data::List(list) => Ok(list),
+            _ => bail!(WRONG_TYPE),
+        }
+    }
+}
+
 /// A stored value and the moment it expires, if it has one.
 struct Entry {
-    value: Vec<u8>,
+    data: Data,
     expires_at: Option<Instant>,
 }
 
-/// The data behind the lock. Only `insert` and `remove` change it, which keeps both fields in sync.
+/// The data behind the lock. Only `insert` and `remove` touch `deadlines`, which keeps both
+/// fields in sync, so never change an entry's `expires_at` in place.
 #[derive(Default)]
 struct Store {
     entries: HashMap<Vec<u8>, Entry>,
@@ -40,12 +82,22 @@ impl Store {
     }
 
     /// Lazy expiry: returns the entry, but deletes it first if its time is up.
-    fn get(&mut self, key: &[u8]) -> Option<&Entry> {
+    fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
         let expires_at = self.entries.get(key)?.expires_at;
         if expires_at.is_some_and(|at| at <= Instant::now()) {
             self.remove(key);
         }
-        self.entries.get(key)
+        self.entries.get_mut(key)
+    }
+
+    /// Returns the key's data, storing `empty` first if the key doesn't exist.
+    fn get_or_insert(&mut self, key: Vec<u8>, empty: Data) -> &mut Data {
+        self.get(&key); // deletes the key if it has expired
+        let new = Entry {
+            data: empty,
+            expires_at: None,
+        };
+        &mut self.entries.entry(key).or_insert(new).data
     }
 
     /// Like `remove`, but returns `None` if the entry had already expired.
@@ -60,15 +112,20 @@ impl Db {
         self.store.lock().unwrap()
     }
 
-    /// Returns a copy of the value, or `None` if the key doesn't exist.
-    pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.lock().get(key).map(|entry| entry.value.clone())
+    /// Returns a copy of the string, or `None` if the key doesn't exist.
+    pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let mut store = self.lock();
+        let Some(entry) = store.get(key) else {
+            return Ok(None);
+        };
+        Ok(Some(entry.data.as_string()?.clone()))
     }
 
-    /// Stores the value, replacing any old one and its expiry time.
+    /// Stores a string, replacing any old value (of any type) and its expiry time.
     pub fn set(&self, key: Vec<u8>, value: Vec<u8>, ttl: Option<Duration>) {
         let expires_at = ttl.map(|ttl| Instant::now() + ttl);
-        self.lock().insert(key, Entry { value, expires_at });
+        let data = Data::String(value);
+        self.lock().insert(key, Entry { data, expires_at });
     }
 
     /// Deletes the keys and returns how many of them existed.
@@ -131,6 +188,7 @@ impl Db {
         removed
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,16 +197,16 @@ mod tests {
     #[test]
     fn set_get_exists_and_del() {
         let db = Db::default();
-        assert_eq!(db.get(b"a"), None);
+        assert_eq!(db.get(b"a").unwrap(), None);
 
         db.set(b"a".to_vec(), b"1".to_vec(), None);
         db.set(b"a".to_vec(), b"2".to_vec(), None);
-        assert_eq!(db.get(b"a"), Some(b"2".to_vec()));
+        assert_eq!(db.get(b"a").unwrap(), Some(b"2".to_vec()));
 
         let keys = [b"a".to_vec(), b"a".to_vec(), b"missing".to_vec()];
         assert_eq!(db.exists(&keys), 2);
         assert_eq!(db.del(&keys), 1);
-        assert_eq!(db.get(b"a"), None);
+        assert_eq!(db.get(b"a").unwrap(), None);
     }
 
     #[test]
@@ -156,7 +214,7 @@ mod tests {
         let db = Db::default();
         let other = db.clone();
         db.set(b"a".to_vec(), b"1".to_vec(), None);
-        assert_eq!(other.get(b"a"), Some(b"1".to_vec()));
+        assert_eq!(other.get(b"a").unwrap(), Some(b"1".to_vec()));
     }
 
     #[test]
@@ -166,9 +224,9 @@ mod tests {
         let ttl = Some(Duration::from_millis(20));
 
         db.set(key.clone(), b"1".to_vec(), ttl);
-        assert_eq!(db.get(&key), Some(b"1".to_vec()));
+        assert_eq!(db.get(&key).unwrap(), Some(b"1".to_vec()));
         sleep(Duration::from_millis(40));
-        assert_eq!(db.get(&key), None);
+        assert_eq!(db.get(&key).unwrap(), None);
 
         db.set(key.clone(), b"1".to_vec(), ttl);
         sleep(Duration::from_millis(40));

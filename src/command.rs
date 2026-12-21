@@ -1,9 +1,17 @@
-use anyhow::{Result, bail};
 use std::time::Duration;
 
-use crate::db::Db;
+use anyhow::{Result, bail};
+
+use crate::db::{Db, End, parse_integer};
 use crate::resp::Value;
 
+/// Every command name we know, to tell a wrong number of arguments from an unknown command.
+const COMMANDS: &[&[u8]] = &[
+    b"PING", b"ECHO", b"GET", b"SET", b"DEL", b"EXISTS", b"EXPIRE", b"TTL", b"PERSIST", b"LPUSH",
+    b"RPUSH", b"LPOP", b"RPOP", b"LLEN", b"LRANGE",
+];
+
+/// A valid command with its arguments, ready to run.
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Ping {
@@ -35,6 +43,23 @@ pub enum Command {
     },
     Persist {
         key: Vec<u8>,
+    },
+    Push {
+        key: Vec<u8>,
+        values: Vec<Vec<u8>>,
+        end: End,
+    },
+    Pop {
+        key: Vec<u8>,
+        end: End,
+    },
+    ListLen {
+        key: Vec<u8>,
+    },
+    ListRange {
+        key: Vec<u8>,
+        start: i64,
+        stop: i64,
     },
 }
 
@@ -96,13 +121,35 @@ impl Command {
             (b"PERSIST", 1) => Command::Persist {
                 key: args.remove(0),
             },
-            (
-                b"PING" | b"ECHO" | b"GET" | b"SET" | b"DEL" | b"EXISTS" | b"EXPIRE" | b"TTL"
-                | b"PERSIST",
-                _,
-            ) => bail!(
+            (b"LPUSH", 2..) => Command::Push {
+                key: args.remove(0),
+                values: args,
+                end: End::Left,
+            },
+            (b"RPUSH", 2..) => Command::Push {
+                key: args.remove(0),
+                values: args,
+                end: End::Right,
+            },
+            (b"LPOP", 1) => Command::Pop {
+                key: args.remove(0),
+                end: End::Left,
+            },
+            (b"RPOP", 1) => Command::Pop {
+                key: args.remove(0),
+                end: End::Right,
+            },
+            (b"LLEN", 1) => Command::ListLen {
+                key: args.remove(0),
+            },
+            (b"LRANGE", 3) => Command::ListRange {
+                start: parse_integer(&args[1])?,
+                stop: parse_integer(&args[2])?,
+                key: args.remove(0),
+            },
+            (known, _) if COMMANDS.contains(&known) => bail!(
                 "ERR wrong number of arguments for '{}' command",
-                String::from_utf8_lossy(&name).to_lowercase()
+                String::from_utf8_lossy(known).to_lowercase()
             ),
             _ => bail!("ERR unknown command '{}'", String::from_utf8_lossy(&name)),
         };
@@ -124,28 +171,27 @@ fn into_args(value: Value) -> Result<Vec<Vec<u8>>> {
     }
     Ok(args)
 }
+
 /// Reads a time given by the client and converts it to milliseconds.
 fn parse_millis(text: &[u8], millis_per_unit: i64, command: &str) -> Result<i64> {
-    let Some(number) = std::str::from_utf8(text)
-        .ok()
-        .and_then(|text| text.parse::<i64>().ok())
-    else {
-        bail!("ERR value is not an integer or out of range");
-    };
     // The limit also protects us: adding a gigantic time to `Instant::now()` would panic.
-    let Some(millis) = number.checked_mul(millis_per_unit) else {
+    let Some(millis) = parse_integer(text)?.checked_mul(millis_per_unit) else {
         bail!("ERR invalid expire time in '{command}' command");
     };
     Ok(millis)
 }
 
-/// Runs a command against the database and returns the reply
+/// Runs a command against the database and returns the reply, which may be an error.
 pub fn execute(command: Command, db: &Db) -> Value {
-    match command {
+    try_execute(command, db).unwrap_or_else(|e| Value::Error(e.to_string()))
+}
+
+fn try_execute(command: Command, db: &Db) -> Result<Value> {
+    let reply = match command {
         Command::Ping { message: None } => Value::SimpleString("PONG".into()),
         Command::Ping { message } => Value::BulkString(message),
         Command::Echo { message } => Value::BulkString(Some(message)),
-        Command::Get { key } => Value::BulkString(db.get(&key)),
+        Command::Get { key } => Value::BulkString(db.get(&key)?),
         Command::Set { key, value, ttl } => {
             db.set(key, value, ttl);
             Value::SimpleString("OK".into())
@@ -160,7 +206,21 @@ pub fn execute(command: Command, db: &Db) -> Value {
             Some(Some(left)) => ((left.as_millis() + 500) / 1000) as i64,
         }),
         Command::Persist { key } => Value::Integer(db.persist(key) as i64),
-    }
+        Command::Push { key, values, end } => Value::Integer(db.push(key, values, end)? as i64),
+        Command::Pop { key, end } => Value::BulkString(db.pop(&key, end)?),
+        Command::ListLen { key } => Value::Integer(db.list_len(&key)? as i64),
+        Command::ListRange { key, start, stop } => bulk_array(db.list_range(&key, start, stop)?),
+    };
+    Ok(reply)
+}
+
+fn bulk_array(items: Vec<Vec<u8>>) -> Value {
+    Value::Array(
+        items
+            .into_iter()
+            .map(|item| Value::BulkString(Some(item)))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -296,5 +356,35 @@ mod tests {
         assert_eq!(run(&["GET", "a"]), Value::BulkString(Some(b"1".to_vec())));
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(run(&["GET", "a"]), Value::BulkString(None));
+    }
+
+    #[test]
+    fn a_list_works_as_a_queue() {
+        let db = Db::default();
+        let run = |parts: &[&str]| execute(Command::from_value(request(parts)).unwrap(), &db);
+        let bulk = |text: &str| Value::BulkString(Some(text.into()));
+
+        assert_eq!(run(&["LPUSH", "q", "job1", "job2"]), Value::Integer(2));
+        assert_eq!(run(&["LLEN", "q"]), Value::Integer(2));
+        assert_eq!(
+            run(&["LRANGE", "q", "0", "-1"]),
+            Value::Array(vec![bulk("job2"), bulk("job1")])
+        );
+        assert_eq!(run(&["RPOP", "q"]), bulk("job1"));
+        assert_eq!(run(&["RPOP", "q"]), bulk("job2"));
+        assert_eq!(run(&["RPOP", "q"]), Value::BulkString(None));
+    }
+
+    #[test]
+    fn using_the_wrong_type_gives_an_error() {
+        let db = Db::default();
+        let run = |parts: &[&str]| execute(Command::from_value(request(parts)).unwrap(), &db);
+        let wrong_type =
+            "WRONGTYPE Operation against a key holding the wrong kind of value".to_string();
+
+        run(&["SET", "s", "text"]);
+        run(&["RPUSH", "l", "a"]);
+        assert_eq!(run(&["LPUSH", "s", "a"]), Value::Error(wrong_type.clone()));
+        assert_eq!(run(&["GET", "l"]), Value::Error(wrong_type));
     }
 }
