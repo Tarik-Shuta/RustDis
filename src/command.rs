@@ -73,7 +73,7 @@ pub fn execute(command: Command, db: &Db) -> Value {
         Command::Echo { message } => Value::BulkString(Some(message)),
         Command::Get { key } => Value::BulkString(db.get(&key)),
         Command::Set { key, value } => {
-            db.set(key, value);
+            db.set(key, value, None);
             Value::SimpleString("OK".into())
         }
         Command::Del { keys } => Value::Integer(db.del(&keys) as i64),

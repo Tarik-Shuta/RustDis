@@ -1,53 +1,101 @@
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-/// The in-memory database
+/// The in-memory database. Cloning it is cheap: every clone points to the same data.
 #[derive(Clone, Default)]
 pub struct Db {
-    entries: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
+    store: Arc<Mutex<Store>>,
+}
+
+/// A stored value and the moment it expires, if it has one.
+struct Entry {
+    value: Vec<u8>,
+    expires_at: Option<Instant>,
+}
+
+/// The data behind the lock. Only `insert` and `remove` change it, which keeps both fields in sync.
+#[derive(Default)]
+struct Store {
+    entries: HashMap<Vec<u8>, Entry>,
+    /// Every key that has an expiry time, soonest first.
+    deadlines: BTreeSet<(Instant, Vec<u8>)>,
+}
+
+impl Store {
+    fn insert(&mut self, key: Vec<u8>, entry: Entry) {
+        self.remove(&key);
+        if let Some(expires_at) = entry.expires_at {
+            self.deadlines.insert((expires_at, key.clone()));
+        }
+        self.entries.insert(key, entry);
+    }
+
+    fn remove(&mut self, key: &[u8]) -> Option<Entry> {
+        let entry = self.entries.remove(key)?;
+        if let Some(expires_at) = entry.expires_at {
+            self.deadlines.remove(&(expires_at, key.to_vec()));
+        }
+        Some(entry)
+    }
+
+    /// Lazy expiry: returns the entry, but deletes it first if its time is up.
+    fn get(&mut self, key: &[u8]) -> Option<&Entry> {
+        let expires_at = self.entries.get(key)?.expires_at;
+        if expires_at.is_some_and(|at| at <= Instant::now()) {
+            self.remove(key);
+        }
+        self.entries.get(key)
+    }
+
+    /// Like `remove`, but returns `None` if the entry had already expired.
+    fn take(&mut self, key: &[u8]) -> Option<Entry> {
+        self.get(key)?;
+        self.remove(key)
+    }
 }
 
 impl Db {
-    /// Returns a copy of the value, or `None` if the key doesn't exist
+    fn lock(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap()
+    }
+
+    /// Returns a copy of the value, or `None` if the key doesn't exist.
     pub fn get(&self, key: &[u8]) -> Option<Vec<u8>> {
-        let entries = self.entries.lock().unwrap();
-        entries.get(key).cloned()
+        self.lock().get(key).map(|entry| entry.value.clone())
     }
 
-    /// Stores the value, replacing any old one
-    pub fn set(&self, key: Vec<u8>, value: Vec<u8>) {
-        let mut entries = self.entries.lock().unwrap();
-        entries.insert(key, value);
+    /// Stores the value, replacing any old one and its expiry time.
+    pub fn set(&self, key: Vec<u8>, value: Vec<u8>, ttl: Option<Duration>) {
+        let expires_at = ttl.map(|ttl| Instant::now() + ttl);
+        self.lock().insert(key, Entry { value, expires_at });
     }
 
-    /// Deletes the keys and returns how many of them existed
+    /// Deletes the keys and returns how many of them existed.
     pub fn del(&self, keys: &[Vec<u8>]) -> usize {
-        let mut entries = self.entries.lock().unwrap();
-        keys.iter()
-            .filter(|key| entries.remove(key.as_slice()).is_some())
-            .count()
+        let mut store = self.lock();
+        keys.iter().filter(|key| store.take(key).is_some()).count()
     }
 
-    /// Counts how many of the keys exist. A key given twice counts twice
+    /// Counts how many of the keys exist. A key given twice counts twice, like in Redis.
     pub fn exists(&self, keys: &[Vec<u8>]) -> usize {
-        let entries = self.entries.lock().unwrap();
-        keys.iter()
-            .filter(|key| entries.contains_key(key.as_slice()))
-            .count()
+        let mut store = self.lock();
+        keys.iter().filter(|key| store.get(key).is_some()).count()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread::sleep;
 
     #[test]
     fn set_get_exists_and_del() {
         let db = Db::default();
         assert_eq!(db.get(b"a"), None);
 
-        db.set(b"a".to_vec(), b"1".to_vec());
-        db.set(b"a".to_vec(), b"2".to_vec());
+        db.set(b"a".to_vec(), b"1".to_vec(), None);
+        db.set(b"a".to_vec(), b"2".to_vec(), None);
         assert_eq!(db.get(b"a"), Some(b"2".to_vec()));
 
         let keys = [b"a".to_vec(), b"a".to_vec(), b"missing".to_vec()];
@@ -60,7 +108,27 @@ mod tests {
     fn clones_share_the_same_data() {
         let db = Db::default();
         let other = db.clone();
-        db.set(b"a".to_vec(), b"1".to_vec());
+        db.set(b"a".to_vec(), b"1".to_vec(), None);
         assert_eq!(other.get(b"a"), Some(b"1".to_vec()));
+    }
+
+    #[test]
+    fn expired_keys_act_as_if_they_never_existed() {
+        let db = Db::default();
+        let key = b"a".to_vec();
+        let ttl = Some(Duration::from_millis(20));
+
+        db.set(key.clone(), b"1".to_vec(), ttl);
+        assert_eq!(db.get(&key), Some(b"1".to_vec()));
+        sleep(Duration::from_millis(40));
+        assert_eq!(db.get(&key), None);
+
+        db.set(key.clone(), b"1".to_vec(), ttl);
+        sleep(Duration::from_millis(40));
+        assert_eq!(db.exists(std::slice::from_ref(&key)), 0);
+
+        db.set(key.clone(), b"1".to_vec(), ttl);
+        sleep(Duration::from_millis(40));
+        assert_eq!(db.del(&[key]), 0);
     }
 }
