@@ -7,8 +7,29 @@ use crate::resp::Value;
 
 /// Every command name we know, to tell a wrong number of arguments from an unknown command.
 const COMMANDS: &[&[u8]] = &[
-    b"PING", b"ECHO", b"GET", b"SET", b"DEL", b"EXISTS", b"EXPIRE", b"TTL", b"PERSIST", b"LPUSH",
-    b"RPUSH", b"LPOP", b"RPOP", b"LLEN", b"LRANGE",
+    b"PING",
+    b"ECHO",
+    b"GET",
+    b"SET",
+    b"DEL",
+    b"EXISTS",
+    b"EXPIRE",
+    b"TTL",
+    b"PERSIST",
+    b"LPUSH",
+    b"RPUSH",
+    b"LPOP",
+    b"RPOP",
+    b"LLEN",
+    b"LRANGE",
+    b"HSET",
+    b"HGET",
+    b"HDEL",
+    b"HGETALL",
+    b"SADD",
+    b"SREM",
+    b"SMEMBERS",
+    b"SISMEMBER",
 ];
 
 /// A valid command with its arguments, ready to run.
@@ -43,6 +64,36 @@ pub enum Command {
     },
     Persist {
         key: Vec<u8>,
+    },
+    HashSet {
+        key: Vec<u8>,
+        fields: Vec<(Vec<u8>, Vec<u8>)>,
+    },
+    HashGet {
+        key: Vec<u8>,
+        field: Vec<u8>,
+    },
+    HashDel {
+        key: Vec<u8>,
+        fields: Vec<Vec<u8>>,
+    },
+    HashGetAll {
+        key: Vec<u8>,
+    },
+    SetAdd {
+        key: Vec<u8>,
+        members: Vec<Vec<u8>>,
+    },
+    SetRemove {
+        key: Vec<u8>,
+        members: Vec<Vec<u8>>,
+    },
+    SetMembers {
+        key: Vec<u8>,
+    },
+    SetContains {
+        key: Vec<u8>,
+        member: Vec<u8>,
     },
     Push {
         key: Vec<u8>,
@@ -147,6 +198,42 @@ impl Command {
                 stop: parse_integer(&args[2])?,
                 key: args.remove(0),
             },
+            // The key plus complete field-value pairs, so an odd number of arguments.
+            (b"HSET", 3..) if args.len() % 2 == 1 => {
+                let key = args.remove(0);
+                let mut args = args.into_iter();
+                let mut fields = Vec::new();
+                while let (Some(field), Some(value)) = (args.next(), args.next()) {
+                    fields.push((field, value));
+                }
+                Command::HashSet { key, fields }
+            }
+            (b"HGET", 2) => Command::HashGet {
+                key: args.remove(0),
+                field: args.remove(0),
+            },
+            (b"HDEL", 2..) => Command::HashDel {
+                key: args.remove(0),
+                fields: args,
+            },
+            (b"HGETALL", 1) => Command::HashGetAll {
+                key: args.remove(0),
+            },
+            (b"SADD", 2..) => Command::SetAdd {
+                key: args.remove(0),
+                members: args,
+            },
+            (b"SREM", 2..) => Command::SetRemove {
+                key: args.remove(0),
+                members: args,
+            },
+            (b"SMEMBERS", 1) => Command::SetMembers {
+                key: args.remove(0),
+            },
+            (b"SISMEMBER", 2) => Command::SetContains {
+                key: args.remove(0),
+                member: args.remove(0),
+            },
             (known, _) if COMMANDS.contains(&known) => bail!(
                 "ERR wrong number of arguments for '{}' command",
                 String::from_utf8_lossy(known).to_lowercase()
@@ -210,6 +297,18 @@ fn try_execute(command: Command, db: &Db) -> Result<Value> {
         Command::Pop { key, end } => Value::BulkString(db.pop(&key, end)?),
         Command::ListLen { key } => Value::Integer(db.list_len(&key)? as i64),
         Command::ListRange { key, start, stop } => bulk_array(db.list_range(&key, start, stop)?),
+        Command::HashSet { key, fields } => Value::Integer(db.hash_set(key, fields)? as i64),
+        Command::HashGet { key, field } => Value::BulkString(db.hash_get(&key, &field)?),
+        Command::HashDel { key, fields } => Value::Integer(db.hash_del(&key, &fields)? as i64),
+        Command::HashGetAll { key } => bulk_array(db.hash_get_all(&key)?),
+        Command::SetAdd { key, members } => Value::Integer(db.set_add(key, members)? as i64),
+        Command::SetRemove { key, members } => {
+            Value::Integer(db.set_remove(&key, &members)? as i64)
+        }
+        Command::SetMembers { key } => bulk_array(db.set_members(&key)?),
+        Command::SetContains { key, member } => {
+            Value::Integer(db.set_contains(&key, &member)? as i64)
+        }
     };
     Ok(reply)
 }
@@ -356,6 +455,21 @@ mod tests {
         assert_eq!(run(&["GET", "a"]), Value::BulkString(Some(b"1".to_vec())));
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(run(&["GET", "a"]), Value::BulkString(None));
+    }
+
+    #[test]
+    fn hset_needs_complete_pairs() {
+        let wrong_count = "ERR wrong number of arguments for 'hset' command";
+        assert_eq!(error_text(&["HSET", "h", "a"]), wrong_count);
+        assert_eq!(error_text(&["HSET", "h", "a", "1", "b"]), wrong_count);
+
+        let db = Db::default();
+        let run = |parts: &[&str]| execute(Command::from_value(request(parts)).unwrap(), &db);
+        assert_eq!(run(&["HSET", "h", "a", "1", "b", "2"]), Value::Integer(2));
+        assert_eq!(
+            run(&["HGET", "h", "b"]),
+            Value::BulkString(Some(b"2".to_vec()))
+        );
     }
 
     #[test]

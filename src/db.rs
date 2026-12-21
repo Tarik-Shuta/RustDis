@@ -1,6 +1,8 @@
+mod hash;
 mod list;
+mod set;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -31,6 +33,8 @@ pub struct Db {
 enum Data {
     String(Vec<u8>),
     List(VecDeque<Vec<u8>>),
+    Hash(HashMap<Vec<u8>, Vec<u8>>),
+    Set(HashSet<Vec<u8>>),
 }
 
 impl Data {
@@ -44,6 +48,20 @@ impl Data {
     fn as_list(&mut self) -> Result<&mut VecDeque<Vec<u8>>> {
         match self {
             Data::List(list) => Ok(list),
+            _ => bail!(WRONG_TYPE),
+        }
+    }
+
+    fn as_hash(&mut self) -> Result<&mut HashMap<Vec<u8>, Vec<u8>>> {
+        match self {
+            Data::Hash(hash) => Ok(hash),
+            _ => bail!(WRONG_TYPE),
+        }
+    }
+
+    fn as_set(&mut self) -> Result<&mut HashSet<Vec<u8>>> {
+        match self {
+            Data::Set(set) => Ok(set),
             _ => bail!(WRONG_TYPE),
         }
     }
