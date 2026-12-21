@@ -146,6 +146,42 @@ impl Db {
         self.lock().insert(key, Entry { data, expires_at });
     }
 
+    /// Adds `amount` to the number stored as a string and returns the result.
+    /// A missing key counts as 0. The expiry time doesn't change.
+    pub fn increment(&self, key: Vec<u8>, amount: i64) -> Result<i64> {
+        let mut store = self.lock();
+        let text = store
+            .get_or_insert(key, Data::String(b"0".to_vec()))
+            .as_string()?;
+        let Some(number) = parse_integer(text)?.checked_add(amount) else {
+            bail!("ERR increment or decrement would overflow");
+        };
+        *text = number.to_string().into_bytes();
+        Ok(number)
+    }
+
+    /// Returns every key, in no particular order.
+    pub fn keys(&self) -> Vec<Vec<u8>> {
+        let now = Instant::now();
+        self.lock()
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.expires_at.is_none_or(|at| at > now))
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    /// Returns the name of the key's type, or `none` if the key doesn't exist.
+    pub fn type_name(&self, key: &[u8]) -> &'static str {
+        match self.lock().get(key).map(|entry| &entry.data) {
+            None => "none",
+            Some(Data::String(_)) => "string",
+            Some(Data::List(_)) => "list",
+            Some(Data::Hash(_)) => "hash",
+            Some(Data::Set(_)) => "set",
+        }
+    }
+
     /// Deletes the keys and returns how many of them existed.
     pub fn del(&self, keys: &[Vec<u8>]) -> usize {
         let mut store = self.lock();
@@ -211,6 +247,31 @@ impl Db {
 mod tests {
     use super::*;
     use std::thread::sleep;
+
+    #[test]
+    fn increment_counts_and_keeps_the_expiry() {
+        let db = Db::default();
+        let key = b"n".to_vec();
+        assert_eq!(db.increment(key.clone(), 1).unwrap(), 1);
+        db.expire(key.clone(), Duration::from_secs(60));
+        assert_eq!(db.increment(key.clone(), -3).unwrap(), -2);
+        assert!(db.ttl(&key).flatten().is_some());
+
+        // Not a number, or too big to add 1 to: an error, and the value stays the same.
+        for bad in ["abc", "+5", "007", "", "9223372036854775807"] {
+            db.set(key.clone(), bad.into(), None);
+            assert!(db.increment(key.clone(), 1).is_err(), "{bad}");
+            assert_eq!(db.get(&key).unwrap(), Some(bad.into()));
+        }
+    }
+
+    #[test]
+    fn keys_leaves_out_expired_keys() {
+        let db = Db::default();
+        db.set(b"a".to_vec(), b"1".to_vec(), None);
+        db.set(b"b".to_vec(), b"1".to_vec(), Some(Duration::ZERO));
+        assert_eq!(db.keys(), [b"a".to_vec()]);
+    }
 
     #[test]
     fn set_get_exists_and_del() {

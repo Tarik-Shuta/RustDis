@@ -30,6 +30,10 @@ const COMMANDS: &[&[u8]] = &[
     b"SREM",
     b"SMEMBERS",
     b"SISMEMBER",
+    b"INCR",
+    b"DECR",
+    b"KEYS",
+    b"TYPE",
 ];
 
 /// A valid command with its arguments, ready to run.
@@ -63,6 +67,14 @@ pub enum Command {
         key: Vec<u8>,
     },
     Persist {
+        key: Vec<u8>,
+    },
+    Increment {
+        key: Vec<u8>,
+        amount: i64,
+    },
+    Keys,
+    Type {
         key: Vec<u8>,
     },
     HashSet {
@@ -234,6 +246,19 @@ impl Command {
                 key: args.remove(0),
                 member: args.remove(0),
             },
+            (b"INCR", 1) => Command::Increment {
+                key: args.remove(0),
+                amount: 1,
+            },
+            (b"DECR", 1) => Command::Increment {
+                key: args.remove(0),
+                amount: -1,
+            },
+            (b"KEYS", 1) if args[0] == b"*" => Command::Keys,
+            (b"KEYS", 1) => bail!("ERR only KEYS * is supported"),
+            (b"TYPE", 1) => Command::Type {
+                key: args.remove(0),
+            },
             (known, _) if COMMANDS.contains(&known) => bail!(
                 "ERR wrong number of arguments for '{}' command",
                 String::from_utf8_lossy(known).to_lowercase()
@@ -297,6 +322,9 @@ fn try_execute(command: Command, db: &Db) -> Result<Value> {
         Command::Pop { key, end } => Value::BulkString(db.pop(&key, end)?),
         Command::ListLen { key } => Value::Integer(db.list_len(&key)? as i64),
         Command::ListRange { key, start, stop } => bulk_array(db.list_range(&key, start, stop)?),
+        Command::Increment { key, amount } => Value::Integer(db.increment(key, amount)?),
+        Command::Keys => bulk_array(db.keys()),
+        Command::Type { key } => Value::SimpleString(db.type_name(&key).into()),
         Command::HashSet { key, fields } => Value::Integer(db.hash_set(key, fields)? as i64),
         Command::HashGet { key, field } => Value::BulkString(db.hash_get(&key, &field)?),
         Command::HashDel { key, fields } => Value::Integer(db.hash_del(&key, &fields)? as i64),
