@@ -82,8 +82,36 @@ impl Db {
         let mut store = self.lock();
         keys.iter().filter(|key| store.get(key).is_some()).count()
     }
-}
 
+    /// Makes the key expire after `ttl`. Returns `false` if the key doesn't exist.
+    pub fn expire(&self, key: Vec<u8>, ttl: Duration) -> bool {
+        let mut store = self.lock();
+        let Some(mut entry) = store.take(&key) else {
+            return false;
+        };
+        entry.expires_at = Some(Instant::now() + ttl);
+        store.insert(key, entry);
+        true
+    }
+
+    /// Removes the expiry time. Returns `false` if the key doesn't exist or had none.
+    pub fn persist(&self, key: Vec<u8>) -> bool {
+        let mut store = self.lock();
+        let Some(mut entry) = store.take(&key) else {
+            return false;
+        };
+        let had_expiry = entry.expires_at.take().is_some();
+        store.insert(key, entry);
+        had_expiry
+    }
+
+    /// Returns the time left: `None` if the key doesn't exist, `Some(None)` if it never expires.
+    pub fn ttl(&self, key: &[u8]) -> Option<Option<Duration>> {
+        let mut store = self.lock();
+        let entry = store.get(key)?;
+        Some(entry.expires_at.map(|at| at - Instant::now()))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
