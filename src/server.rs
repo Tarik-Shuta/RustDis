@@ -1,4 +1,5 @@
 use bytes::{Buf, BytesMut};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{error, info};
@@ -12,6 +13,7 @@ pub async fn run(addr: &str) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
     info!("listening on {addr}");
     let db = Db::default();
+    tokio::spawn(delete_expired_keys(db.clone()));
 
     loop {
         let (socket, addr) = listener.accept().await?;
@@ -24,6 +26,25 @@ pub async fn run(addr: &str) -> anyhow::Result<()> {
             }
             info!("client {addr} disconnected");
         });
+    }
+}
+/// Deletes expired keys in the background, even if nobody reads them.
+async fn delete_expired_keys(db: Db) {
+    const BATCH: usize = 1000;
+    let mut timer = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        timer.tick().await;
+        // Small batches: the lock is released between them, so clients never wait long.
+        loop {
+            let removed = db.remove_expired(BATCH);
+            if removed > 0 {
+                info!("deleted {removed} expired keys");
+            }
+            if removed < BATCH {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
     }
 }
 

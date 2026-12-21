@@ -111,6 +111,25 @@ impl Db {
         let entry = store.get(key)?;
         Some(entry.expires_at.map(|at| at - Instant::now()))
     }
+
+    /// Active expiry: deletes up to `limit` expired keys and returns how many it deleted.
+    pub fn remove_expired(&self, limit: usize) -> usize {
+        let mut store = self.lock();
+        let now = Instant::now();
+        let mut removed = 0;
+        while removed < limit {
+            let Some((expires_at, key)) = store.deadlines.first() else {
+                break;
+            };
+            if *expires_at > now {
+                break; // soonest first, so nothing after this has expired either
+            }
+            let key = key.clone();
+            store.remove(&key);
+            removed += 1;
+        }
+        removed
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -158,5 +177,33 @@ mod tests {
         db.set(key.clone(), b"1".to_vec(), ttl);
         sleep(Duration::from_millis(40));
         assert_eq!(db.del(&[key]), 0);
+    }
+
+    #[test]
+    fn remove_expired_deletes_only_expired_keys() {
+        let db = Db::default();
+        let ttl = Some(Duration::from_millis(20));
+        for key in [b"a", b"b", b"c"] {
+            db.set(key.to_vec(), b"1".to_vec(), ttl);
+        }
+        db.set(
+            b"later".to_vec(),
+            b"1".to_vec(),
+            Some(Duration::from_secs(60)),
+        );
+        db.set(b"never".to_vec(), b"1".to_vec(), None);
+        // These two had a short expiry, but no longer do.
+        db.set(b"replaced".to_vec(), b"1".to_vec(), ttl);
+        db.set(b"replaced".to_vec(), b"2".to_vec(), None);
+        db.set(b"persisted".to_vec(), b"1".to_vec(), ttl);
+        db.persist(b"persisted".to_vec());
+        sleep(Duration::from_millis(40));
+
+        assert_eq!(db.remove_expired(2), 2);
+        assert_eq!(db.remove_expired(2), 1);
+        assert_eq!(db.remove_expired(2), 0);
+        let store = db.lock();
+        assert_eq!(store.entries.len(), 4);
+        assert_eq!(store.deadlines.len(), 1);
     }
 }
