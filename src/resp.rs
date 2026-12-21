@@ -97,7 +97,8 @@ fn write_value(value: &Value, out: &mut Vec<u8>) {
             // Error text can include client input;
             let msg = msg.replace(['\r', '\n'], " ");
             out.extend_from_slice(format!("-{msg}\r\n").as_bytes());
-        }        Value::Integer(n) => out.extend_from_slice(format!(":{n}\r\n").as_bytes()),
+        }
+        Value::Integer(n) => out.extend_from_slice(format!(":{n}\r\n").as_bytes()),
         Value::BulkString(None) => out.extend_from_slice(b"$-1\r\n"),
         Value::BulkString(Some(data)) => {
             out.extend_from_slice(format!("${}\r\n", data.len()).as_bytes());
