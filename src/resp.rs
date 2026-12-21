@@ -93,8 +93,11 @@ pub fn serialize(value: &Value) -> Vec<u8> {
 fn write_value(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::SimpleString(s) => out.extend_from_slice(format!("+{s}\r\n").as_bytes()),
-        Value::Error(msg) => out.extend_from_slice(format!("-{msg}\r\n").as_bytes()),
-        Value::Integer(n) => out.extend_from_slice(format!(":{n}\r\n").as_bytes()),
+        Value::Error(msg) => {
+            // Error text can include client input;
+            let msg = msg.replace(['\r', '\n'], " ");
+            out.extend_from_slice(format!("-{msg}\r\n").as_bytes());
+        }        Value::Integer(n) => out.extend_from_slice(format!(":{n}\r\n").as_bytes()),
         Value::BulkString(None) => out.extend_from_slice(b"$-1\r\n"),
         Value::BulkString(Some(data)) => {
             out.extend_from_slice(format!("${}\r\n", data.len()).as_bytes());
@@ -219,5 +222,10 @@ mod tests {
         assert_eq!(serialize(&Value::SimpleString("PONG".into())), b"+PONG\r\n");
         assert_eq!(serialize(&bulk("hello")), b"$5\r\nhello\r\n");
         assert_eq!(serialize(&Value::BulkString(None)), b"$-1\r\n");
+    }
+    #[test]
+    fn error_text_cannot_break_the_reply_into_two_lines() {
+        let error = Value::Error("ERR unknown command 'a\r\n+OK'".into());
+        assert_eq!(serialize(&error), b"-ERR unknown command 'a  +OK'\r\n");
     }
 }
