@@ -34,6 +34,9 @@ const COMMANDS: &[&[u8]] = &[
     b"KEYS",
     b"TYPE",
     b"BGREWRITEAOF",
+    b"SUBSCRIBE",
+    b"UNSUBSCRIBE",
+    b"PUBLISH",
 ];
 
 /// A valid command with its arguments, ready to run.
@@ -75,6 +78,17 @@ pub enum Command {
     },
     Keys,
     RewriteAof,
+    Subscribe {
+        channels: Vec<Vec<u8>>,
+    },
+    /// No channels means all of them.
+    Unsubscribe {
+        channels: Vec<Vec<u8>>,
+    },
+    Publish {
+        channel: Vec<u8>,
+        message: Vec<u8>,
+    },
     Type {
         key: Vec<u8>,
     },
@@ -267,6 +281,12 @@ impl Command {
             (b"KEYS", 1) if args[0] == b"*" => Command::Keys,
             (b"KEYS", 1) => bail!("ERR only KEYS * is supported"),
             (b"BGREWRITEAOF", 0) => Command::RewriteAof,
+            (b"SUBSCRIBE", 1..) => Command::Subscribe { channels: args },
+            (b"UNSUBSCRIBE", _) => Command::Unsubscribe { channels: args },
+            (b"PUBLISH", 2) => Command::Publish {
+                channel: args.remove(0),
+                message: args.remove(0),
+            },
             (b"TYPE", 1) => Command::Type {
                 key: args.remove(0),
             },
@@ -324,6 +344,9 @@ impl Command {
             | Command::Ttl { .. }
             | Command::Keys
             | Command::RewriteAof
+            | Command::Subscribe { .. }
+            | Command::Unsubscribe { .. }
+            | Command::Publish { .. }
             | Command::Type { .. }
             | Command::HashGet { .. }
             | Command::HashGetAll { .. }
@@ -414,6 +437,10 @@ fn try_execute(command: Command, db: &Db) -> Result<Value> {
         Command::Keys => bulk_array(db.keys()),
         // `Aof::execute` handles it, because it needs the file and not only the data.
         Command::RewriteAof => bail!("ERR BGREWRITEAOF needs the append-only file"),
+        // `Subscriber::execute` handles these, because they need the client's connection.
+        Command::Subscribe { .. } | Command::Unsubscribe { .. } | Command::Publish { .. } => {
+            bail!("ERR Pub/Sub needs a client connection")
+        }
         Command::Type { key } => Value::SimpleString(db.type_name(&key).into()),
         Command::HashSet { key, fields } => Value::Integer(db.hash_set(key, fields)? as i64),
         Command::HashGet { key, field } => Value::BulkString(db.hash_get(&key, &field)?),

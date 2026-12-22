@@ -2,6 +2,7 @@ mod aof;
 mod command;
 mod db;
 mod options;
+mod pubsub;
 mod resp;
 mod server;
 

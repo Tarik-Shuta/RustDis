@@ -1,3 +1,4 @@
+use anyhow::bail;
 use bytes::BytesMut;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8,6 +9,7 @@ use crate::aof::Aof;
 use crate::command::Command;
 use crate::db::Db;
 use crate::options::{Fsync, Options};
+use crate::pubsub::{PubSub, Subscriber};
 use crate::resp::{self, Value};
 
 /// Loads the saved data, then serves every client in its own task
@@ -32,15 +34,17 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
         });
     }
     tokio::spawn(delete_expired_keys(db.clone(), aof.clone()));
+    let pubsub = PubSub::default();
 
     loop {
         let (socket, addr) = listener.accept().await?;
         info!("client connected from {addr}");
+        let subscriber = pubsub.connect();
         let db = db.clone();
         let aof = aof.clone();
 
         tokio::spawn(async move {
-            if let Err(e) = handle_client(socket, db, aof).await {
+            if let Err(e) = handle_client(socket, db, aof, subscriber).await {
                 error!("error with {addr}: {e}");
             }
             info!("client {addr} disconnected");
@@ -67,22 +71,46 @@ async fn delete_expired_keys(db: Db, aof: Aof) {
     }
 }
 
-async fn handle_client(mut socket: TcpStream, db: Db, aof: Aof) -> anyhow::Result<()> {
+async fn handle_client(
+    mut socket: TcpStream,
+    db: Db,
+    aof: Aof,
+    mut subscriber: Subscriber,
+) -> anyhow::Result<()> {
+    // Send small replies right away, instead of waiting to combine them with later ones.
+    socket.set_nodelay(true)?;
     let mut buf = BytesMut::with_capacity(4096);
     loop {
-        if socket.read_buf(&mut buf).await? == 0 {
-            return Ok(());
+        // Wait for whichever comes first: bytes from this client, or messages from others.
+        tokio::select! {
+            read = socket.read_buf(&mut buf) => {
+                if read? == 0 {
+                    return Ok(());
+                }
+            }
+            messages = subscriber.receive() => {
+                let Some(messages) = messages else {
+                    bail!("too slow to read its messages");
+                };
+                socket.write_all(&messages).await?;
+                continue;
+            }
         }
         // One read can hold half a command, exactly one, or several (pipelining).
         loop {
             match resp::parse(&buf) {
                 Ok(Some((value, used))) => {
                     let raw = buf.split_to(used);
-                    let reply = match Command::from_value(value) {
-                        Ok(command) => aof.execute(command, &raw, &db),
-                        Err(e) => Value::Error(e.to_string()),
+                    let replies = match Command::from_value(value) {
+                        Ok(command) => match subscriber.execute(&command) {
+                            Some(replies) => replies,
+                            None => vec![aof.execute(command, &raw, &db)],
+                        },
+                        Err(e) => vec![Value::Error(e.to_string())],
                     };
-                    socket.write_all(&resp::serialize(&reply)).await?;
+                    for reply in replies {
+                        socket.write_all(&resp::serialize(&reply)).await?;
+                    }
                 }
                 Ok(None) => break,
                 Err(e) => {
