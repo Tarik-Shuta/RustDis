@@ -7,7 +7,7 @@ use tracing::{error, info};
 use crate::aof::Aof;
 use crate::command::Command;
 use crate::db::Db;
-use crate::options::Options;
+use crate::options::{Fsync, Options};
 use crate::resp::{self, Value};
 
 /// Loads the saved data, then serves every client in its own task
@@ -16,7 +16,21 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     info!("listening on {}", listener.local_addr()?);
     // After `bind`: if another server already runs here, we stop before touching its file.
     let db = Db::default();
-    let aof = Aof::open(options.dir.join("appendonly.aof"), &db)?;
+    let aof = if options.appendonly {
+        Aof::open(options.dir.join("appendonly.aof"), options.appendfsync, &db)?
+    } else {
+        Aof::disabled()
+    };
+    if options.appendfsync == Fsync::Everysec {
+        // A normal thread, not a tokio task: waiting for the disk would block tokio's threads.
+        let aof = aof.clone();
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(1));
+                aof.sync();
+            }
+        });
+    }
     tokio::spawn(delete_expired_keys(db.clone(), aof.clone()));
 
     loop {

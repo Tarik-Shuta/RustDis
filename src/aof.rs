@@ -1,25 +1,70 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context, Result};
 use tracing::{error, info, warn};
 
 use crate::command::{Command, bulk_array, execute};
 use crate::db::Db;
+use crate::options::Fsync;
 use crate::resp::{self, Value};
 
 /// The append-only file: every command that changed the data, in the order they ran.
 /// Cloning it is cheap: every clone writes to the same file.
 #[derive(Clone)]
 pub struct Aof {
-    file: Arc<Mutex<File>>,
+    log: Arc<Mutex<Log>>,
+}
+
+/// The open file, behind the lock.
+struct Log {
+    /// `None` with `--appendonly no`: then nothing is saved.
+    file: Option<File>,
+    fsync: Fsync,
+    /// Whether something was written since the last fsync.
+    unsynced: bool,
+}
+
+impl Log {
+    /// Adds an entry to the end of the file.
+    fn append(&mut self, entry: &[u8]) {
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        if let Err(e) = file.write_all(entry) {
+            stop(e);
+        }
+        self.unsynced = true;
+    }
+
+    /// Adds a `DEL` for every key that expired.
+    fn append_expired(&mut self, db: &Db) {
+        for key in db.take_expired() {
+            let del = bulk_array(vec![b"DEL".to_vec(), key]);
+            self.append(&resp::serialize(&del));
+        }
+    }
+
+    /// With `--appendfsync always`, waits until everything written is really on the disk.
+    fn sync_if_always(&mut self) {
+        if self.fsync == Fsync::Always
+            && self.unsynced
+            && let Some(file) = &self.file
+        {
+            // shortcut: this blocks a tokio thread, give the file its own thread if `always` gets slow
+            if let Err(e) = file.sync_data() {
+                stop(e);
+            }
+            self.unsynced = false;
+        }
+    }
 }
 
 impl Aof {
     /// Opens the file, or creates it, and runs every command in it to rebuild the data.
-    pub fn open(path: impl AsRef<Path>, db: &Db) -> Result<Aof> {
+    pub fn open(path: impl AsRef<Path>, fsync: Fsync, db: &Db) -> Result<Aof> {
         let path = path.as_ref();
         let mut file = OpenOptions::new()
             .read(true)
@@ -29,6 +74,7 @@ impl Aof {
             .with_context(|| format!("cannot open {}", path.display()))?;
         file.try_lock()
             .with_context(|| format!("another server is using {}", path.display()))?;
+        sync_folder(path)?;
         // shortcut: the whole file is in memory while loading, read it in pieces if it gets huge
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
@@ -42,33 +88,72 @@ impl Aof {
             file.set_len(complete as u64)?;
         }
         Ok(Aof {
-            file: Arc::new(Mutex::new(file)),
+            log: Arc::new(Mutex::new(Log {
+                file: Some(file),
+                fsync,
+                unsynced: false,
+            })),
         })
+    }
+
+    /// For `--appendonly no`: runs commands without saving them.
+    pub fn disabled() -> Aof {
+        Aof {
+            log: Arc::new(Mutex::new(Log {
+                file: None,
+                fsync: Fsync::No,
+                unsynced: false,
+            })),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Log> {
+        self.log.lock().unwrap()
     }
 
     /// Runs a command and saves it if it changed something. Returns the reply.
     pub fn execute(&self, command: Command, raw: &[u8], db: &Db) -> Value {
         let entry = command.log_entry(raw);
         // Locked until the end, so commands are saved in exactly the order they ran.
-        let mut file = self.file.lock().unwrap();
+        let mut log = self.lock();
         let reply = execute(command, db);
-        save_expired(&mut file, db);
+        log.append_expired(db);
         // An error or a null reply (popping from a missing list) means nothing changed.
         let changed = !matches!(reply, Value::Error(_) | Value::BulkString(None));
         if let Some(entry) = entry
             && changed
         {
-            save(&mut file, &entry);
+            log.append(&entry);
         }
+        log.sync_if_always();
         reply
     }
 
     /// Deletes up to `limit` expired keys and returns how many it deleted.
     pub fn remove_expired(&self, db: &Db, limit: usize) -> usize {
-        let mut file = self.file.lock().unwrap();
+        let mut log = self.lock();
         let removed = db.remove_expired(limit);
-        save_expired(&mut file, db);
+        log.append_expired(db);
+        log.sync_if_always();
         removed
+    }
+
+    /// Forces everything written so far onto the disk. For `--appendfsync everysec`.
+    pub fn sync(&self) {
+        let file = {
+            let mut log = self.lock();
+            if !log.unsynced {
+                return;
+            }
+            log.unsynced = false;
+            log.file.as_ref().map(File::try_clone)
+        };
+        // The lock is released here, so clients don't wait for the disk.
+        if let Some(file) = file
+            && let Err(e) = file.and_then(|file| file.sync_data())
+        {
+            stop(e);
+        }
     }
 }
 
@@ -91,20 +176,18 @@ fn replay(bytes: &[u8], db: &Db) -> Result<usize> {
     Ok(pos)
 }
 
-/// Saves a `DEL` for every key that expired.
-fn save_expired(file: &mut File, db: &Db) {
-    for key in db.take_expired() {
-        let del = bulk_array(vec![b"DEL".to_vec(), key]);
-        save(file, &resp::serialize(&del));
+/// Makes sure a new or renamed file is still in its folder after a power cut.
+fn sync_folder(path: &Path) -> Result<()> {
+    if let Some(folder) = path.parent() {
+        File::open(folder)?.sync_all()?;
     }
+    Ok(())
 }
 
-/// Stops the server if writing fails: better than telling clients their data is saved when it isn't.
-fn save(file: &mut File, entry: &[u8]) {
-    if let Err(e) = file.write_all(entry) {
-        error!("cannot write to the append-only file, stopping: {e}");
-        std::process::exit(1);
-    }
+/// Stops the server if saving fails: better than telling clients their data is saved when it isn't.
+fn stop(e: std::io::Error) -> ! {
+    error!("cannot write to the append-only file, stopping: {e}");
+    std::process::exit(1);
 }
 
 #[cfg(test)]
@@ -124,7 +207,7 @@ mod tests {
     /// Starts a "server": an empty database, filled from the file.
     fn start(path: &Path) -> (Db, Aof) {
         let db = Db::default();
-        let aof = Aof::open(path, &db).unwrap();
+        let aof = Aof::open(path, Fsync::Always, &db).unwrap();
         (db, aof)
     }
 
@@ -252,12 +335,21 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn without_a_file_commands_still_work() {
+        let server = (Db::default(), Aof::disabled());
+        run(&server, "SET a 1 PX 20");
+        assert_eq!(run(&server, "GET a"), bulk("1"));
+        sleep(Duration::from_millis(40));
+        assert_eq!(server.1.remove_expired(&server.0, 10), 1);
+        server.1.sync();
+    }
 
     #[test]
     fn two_servers_cannot_use_the_same_file() {
         let path = temp_file("locked");
         let server = start(&path);
-        assert!(Aof::open(&path, &Db::default()).is_err());
+        assert!(Aof::open(&path, Fsync::No, &Db::default()).is_err());
         drop(server);
         start(&path);
         std::fs::remove_file(path).unwrap();
@@ -268,7 +360,7 @@ mod tests {
         let path = temp_file("damaged");
         for bad in ["hello\r\n", "*1\r\n$3\r\nFOO\r\n"] {
             std::fs::write(&path, bad).unwrap();
-            assert!(Aof::open(&path, &Db::default()).is_err());
+            assert!(Aof::open(&path, Fsync::No, &Db::default()).is_err());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
         }
         std::fs::remove_file(path).unwrap();
