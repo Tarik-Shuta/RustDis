@@ -1,6 +1,5 @@
-use std::time::Duration;
-
 use anyhow::{Result, bail};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::db::{Db, End, parse_integer};
 use crate::resp::Value;
@@ -14,6 +13,7 @@ const COMMANDS: &[&[u8]] = &[
     b"DEL",
     b"EXISTS",
     b"EXPIRE",
+    b"PEXPIREAT",
     b"TTL",
     b"PERSIST",
     b"LPUSH",
@@ -51,7 +51,7 @@ pub enum Command {
     Set {
         key: Vec<u8>,
         value: Vec<u8>,
-        ttl: Option<Duration>,
+        expires_at: Option<SystemTime>,
     },
     Del {
         keys: Vec<Vec<u8>>,
@@ -61,7 +61,7 @@ pub enum Command {
     },
     Expire {
         key: Vec<u8>,
-        ttl: Duration,
+        expires_at: SystemTime,
     },
     Ttl {
         key: Vec<u8>,
@@ -150,32 +150,41 @@ impl Command {
             (b"SET", 2) => Command::Set {
                 key: args.remove(0),
                 value: args.remove(0),
-                ttl: None,
+                expires_at: None,
             },
             (b"SET", 4) => {
-                let millis = match args[2].to_ascii_uppercase().as_slice() {
-                    b"EX" => parse_millis(&args[3], 1000, "set")?,
-                    b"PX" => parse_millis(&args[3], 1, "set")?,
+                // EX and PX count from now, PXAT counts from 1970.
+                let (start, unit) = match args[2].to_ascii_uppercase().as_slice() {
+                    b"EX" => (now_millis(), 1000),
+                    b"PX" => (now_millis(), 1),
+                    b"PXAT" => (0, 1),
                     _ => bail!("ERR syntax error"),
                 };
+                let millis = parse_millis(&args[3], unit, "set")?;
                 if millis <= 0 {
                     bail!("ERR invalid expire time in 'set' command");
                 }
                 Command::Set {
                     key: args.remove(0),
                     value: args.remove(0),
-                    ttl: Some(Duration::from_millis(millis as u64)),
+                    expires_at: Some(deadline(start, millis, "set")?),
                 }
             }
             (b"SET", 3..) => bail!("ERR syntax error"),
             (b"DEL", 1..) => Command::Del { keys: args },
             (b"EXISTS", 1..) => Command::Exists { keys: args },
             (b"EXPIRE", 2) => {
-                // Zero or less means "expire right now".
-                let millis = parse_millis(&args[1], 1000, "expire")?.max(0);
+                let millis = parse_millis(&args[1], 1000, "expire")?;
                 Command::Expire {
                     key: args.remove(0),
-                    ttl: Duration::from_millis(millis as u64),
+                    expires_at: deadline(now_millis(), millis, "expire")?,
+                }
+            }
+            (b"PEXPIREAT", 2) => {
+                let millis = parse_millis(&args[1], 1, "pexpireat")?;
+                Command::Expire {
+                    key: args.remove(0),
+                    expires_at: deadline(0, millis, "pexpireat")?,
                 }
             }
             (b"TTL", 1) => Command::Ttl {
@@ -286,11 +295,29 @@ fn into_args(value: Value) -> Result<Vec<Vec<u8>>> {
 
 /// Reads a time given by the client and converts it to milliseconds.
 fn parse_millis(text: &[u8], millis_per_unit: i64, command: &str) -> Result<i64> {
-    // The limit also protects us: adding a gigantic time to `Instant::now()` would panic.
     let Some(millis) = parse_integer(text)?.checked_mul(millis_per_unit) else {
         bail!("ERR invalid expire time in '{command}' command");
     };
     Ok(millis)
+}
+
+/// Returns the moment `millis` after `start`. `start` is in milliseconds since 1970.
+fn deadline(start: i64, millis: i64, command: &str) -> Result<SystemTime> {
+    let Some(at) = start.checked_add(millis) else {
+        bail!("ERR invalid expire time in '{command}' command");
+    };
+    // A moment before 1970 is in the past anyway, so 1970 works just as well.
+    Ok(UNIX_EPOCH + Duration::from_millis(at.max(0) as u64))
+}
+
+fn now_millis() -> i64 {
+    to_millis(SystemTime::now())
+}
+
+/// Converts a moment to milliseconds since 1970.
+fn to_millis(moment: SystemTime) -> i64 {
+    let since_1970 = moment.duration_since(UNIX_EPOCH).unwrap_or_default();
+    since_1970.as_millis() as i64
 }
 
 /// Runs a command against the database and returns the reply, which may be an error.
@@ -304,13 +331,17 @@ fn try_execute(command: Command, db: &Db) -> Result<Value> {
         Command::Ping { message } => Value::BulkString(message),
         Command::Echo { message } => Value::BulkString(Some(message)),
         Command::Get { key } => Value::BulkString(db.get(&key)?),
-        Command::Set { key, value, ttl } => {
-            db.set(key, value, ttl);
+        Command::Set {
+            key,
+            value,
+            expires_at,
+        } => {
+            db.set(key, value, expires_at);
             Value::SimpleString("OK".into())
         }
         Command::Del { keys } => Value::Integer(db.del(&keys) as i64),
         Command::Exists { keys } => Value::Integer(db.exists(&keys) as i64),
-        Command::Expire { key, ttl } => Value::Integer(db.expire(key, ttl) as i64),
+        Command::Expire { key, expires_at } => Value::Integer(db.expire(key, expires_at) as i64),
         Command::Ttl { key } => Value::Integer(match db.ttl(&key) {
             None => -2,
             Some(None) => -1,
@@ -373,7 +404,7 @@ mod tests {
         let expected = Command::Set {
             key: b"Key".to_vec(),
             value: b"Value".to_vec(),
-            ttl: None,
+            expires_at: None,
         };
         let command = Command::from_value(request(&["sEt", "Key", "Value"])).unwrap();
         assert_eq!(command, expected);
@@ -415,19 +446,20 @@ mod tests {
     }
 
     #[test]
-    fn set_reads_ex_and_px() {
-        let ttl_of = |parts: &[&str]| match Command::from_value(request(parts)).unwrap() {
-            Command::Set { ttl, .. } => ttl,
-            other => panic!("expected SET, got {other:?}"),
-        };
-        assert_eq!(
-            ttl_of(&["SET", "a", "1", "ex", "10"]),
-            Some(Duration::from_secs(10))
-        );
-        assert_eq!(
-            ttl_of(&["SET", "a", "1", "PX", "10"]),
-            Some(Duration::from_millis(10))
-        );
+    fn set_reads_ex_px_and_pxat() {
+        let db = Db::default();
+        let run = |parts: &[&str]| execute(Command::from_value(request(parts)).unwrap(), &db);
+
+        run(&["SET", "a", "1", "ex", "10"]);
+        assert_eq!(run(&["TTL", "a"]), Value::Integer(10));
+        run(&["SET", "a", "1", "PX", "20000"]);
+        assert_eq!(run(&["TTL", "a"]), Value::Integer(20));
+        let in_30_seconds = (now_millis() + 30_000).to_string();
+        run(&["SET", "a", "1", "PXAT", &in_30_seconds]);
+        assert_eq!(run(&["TTL", "a"]), Value::Integer(30));
+        // A moment in the past: the key expires immediately.
+        run(&["SET", "a", "1", "PXAT", "1"]);
+        assert_eq!(run(&["TTL", "a"]), Value::Integer(-2));
     }
 
     #[test]
@@ -439,6 +471,7 @@ mod tests {
         assert_eq!(error_text(&["EXPIRE", "a", "abc"]), not_a_number);
         assert_eq!(error_text(&["SET", "a", "1", "EX", "0"]), invalid);
         assert_eq!(error_text(&["SET", "a", "1", "EX", &huge]), invalid);
+        assert_eq!(error_text(&["SET", "a", "1", "PX", &huge]), invalid);
         assert_eq!(error_text(&["SET", "a", "1", "EX"]), "ERR syntax error");
         assert_eq!(
             error_text(&["SET", "a", "1", "FOO", "1"]),
@@ -447,13 +480,14 @@ mod tests {
     }
 
     #[test]
-    fn largest_allowed_time_does_not_crash() {
+    fn a_huge_time_does_not_crash() {
         let db = Db::default();
+        let run = |parts: &[&str]| execute(Command::from_value(request(parts)).unwrap(), &db);
         let huge = i64::MAX.to_string();
-        let command = Command::from_value(request(&["SET", "a", "1", "PX", &huge])).unwrap();
-        execute(command, &db);
-        let ttl = execute(Command::Ttl { key: b"a".to_vec() }, &db);
-        assert_eq!(ttl, Value::Integer(i64::MAX / 1000 + 1));
+        run(&["SET", "a", "1", "PXAT", &huge]);
+        assert_eq!(run(&["EXISTS", "a"]), Value::Integer(1));
+        assert_eq!(run(&["PEXPIREAT", "a", &huge]), Value::Integer(1));
+        assert_eq!(run(&["EXISTS", "a"]), Value::Integer(1));
     }
 
     #[test]
