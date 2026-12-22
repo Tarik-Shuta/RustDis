@@ -31,6 +31,9 @@ const COMMANDS: &[&[u8]] = &[
     b"SISMEMBER",
     b"INCR",
     b"DECR",
+    b"INCRBY",
+    b"DECRBY",
+    b"SETEX",
     b"KEYS",
     b"TYPE",
     b"BGREWRITEAOF",
@@ -278,6 +281,32 @@ impl Command {
                 key: args.remove(0),
                 amount: -1,
             },
+            (b"INCRBY", 2) => Command::Increment {
+                amount: parse_integer(&args[1])?,
+                key: args.remove(0),
+            },
+            (b"DECRBY", 2) => {
+                // The smallest i64 has no positive version, so `-amount` could overflow.
+                let Some(amount) = parse_integer(&args[1])?.checked_neg() else {
+                    bail!("ERR decrement would overflow");
+                };
+                Command::Increment {
+                    key: args.remove(0),
+                    amount,
+                }
+            }
+            // An older way to write SET with EX. Client libraries still use it.
+            (b"SETEX", 3) => {
+                let millis = parse_millis(&args[1], 1000, "setex")?;
+                if millis <= 0 {
+                    bail!("ERR invalid expire time in 'setex' command");
+                }
+                Command::Set {
+                    key: args.remove(0),
+                    value: args.remove(1),
+                    expires_at: Some(deadline(now_millis(), millis, "setex")?),
+                }
+            }
             (b"KEYS", 1) if args[0] == b"*" => Command::Keys,
             (b"KEYS", 1) => bail!("ERR only KEYS * is supported"),
             (b"BGREWRITEAOF", 0) => Command::RewriteAof,
@@ -604,6 +633,31 @@ mod tests {
         assert_eq!(run(&["GET", "a"]), Value::BulkString(Some(b"1".to_vec())));
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(run(&["GET", "a"]), Value::BulkString(None));
+    }
+    #[test]
+    fn incrby_decrby_and_setex() {
+        let db = Db::default();
+        let run = |parts: &[&str]| execute(Command::from_value(request(parts)).unwrap(), &db);
+
+        assert_eq!(run(&["INCRBY", "n", "10"]), Value::Integer(10));
+        assert_eq!(run(&["DECRBY", "n", "3"]), Value::Integer(7));
+        assert_eq!(run(&["INCRBY", "n", "-5"]), Value::Integer(2));
+        let smallest = i64::MIN.to_string();
+        assert_eq!(
+            error_text(&["DECRBY", "n", &smallest]),
+            "ERR decrement would overflow"
+        );
+
+        run(&["SETEX", "a", "10", "text"]);
+        assert_eq!(
+            run(&["GET", "a"]),
+            Value::BulkString(Some(b"text".to_vec()))
+        );
+        assert_eq!(run(&["TTL", "a"]), Value::Integer(10));
+        assert_eq!(
+            error_text(&["SETEX", "a", "0", "text"]),
+            "ERR invalid expire time in 'setex' command"
+        );
     }
 
     #[test]
