@@ -7,15 +7,16 @@ use tracing::{error, info};
 use crate::aof::Aof;
 use crate::command::Command;
 use crate::db::Db;
+use crate::options::Options;
 use crate::resp::{self, Value};
 
-/// Loads the data saved in `aof_path`, then serves every client of `addr` in its own task
-pub async fn run(addr: &str, aof_path: &str) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(addr).await?;
-    info!("listening on {addr}");
+/// Loads the saved data, then serves every client in its own task
+pub async fn run(options: Options) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", options.port)).await?;
+    info!("listening on {}", listener.local_addr()?);
     // After `bind`: if another server already runs here, we stop before touching its file.
     let db = Db::default();
-    let aof = Aof::open(aof_path, &db)?;
+    let aof = Aof::open(options.dir.join("appendonly.aof"), &db)?;
     tokio::spawn(delete_expired_keys(db.clone(), aof.clone()));
 
     loop {

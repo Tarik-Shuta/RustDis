@@ -27,6 +27,8 @@ impl Aof {
             .create(true)
             .open(path)
             .with_context(|| format!("cannot open {}", path.display()))?;
+        file.try_lock()
+            .with_context(|| format!("another server is using {}", path.display()))?;
         // shortcut: the whole file is in memory while loading, read it in pieces if it gets huge
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
@@ -248,6 +250,16 @@ mod tests {
             assert_eq!(run(&server, "GET a"), bulk("1"), "cut at {cut}");
             assert_eq!(run(&server, "GET b"), bulk("2"), "cut at {cut}");
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn two_servers_cannot_use_the_same_file() {
+        let path = temp_file("locked");
+        let server = start(&path);
+        assert!(Aof::open(&path, &Db::default()).is_err());
+        drop(server);
+        start(&path);
         std::fs::remove_file(path).unwrap();
     }
 
