@@ -1,3 +1,4 @@
+mod dump;
 mod hash;
 mod list;
 mod set;

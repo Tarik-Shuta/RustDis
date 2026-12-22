@@ -33,6 +33,7 @@ const COMMANDS: &[&[u8]] = &[
     b"DECR",
     b"KEYS",
     b"TYPE",
+    b"BGREWRITEAOF",
 ];
 
 /// A valid command with its arguments, ready to run.
@@ -73,6 +74,7 @@ pub enum Command {
         amount: i64,
     },
     Keys,
+    RewriteAof,
     Type {
         key: Vec<u8>,
     },
@@ -264,6 +266,7 @@ impl Command {
             },
             (b"KEYS", 1) if args[0] == b"*" => Command::Keys,
             (b"KEYS", 1) => bail!("ERR only KEYS * is supported"),
+            (b"BGREWRITEAOF", 0) => Command::RewriteAof,
             (b"TYPE", 1) => Command::Type {
                 key: args.remove(0),
             },
@@ -320,6 +323,7 @@ impl Command {
             | Command::Exists { .. }
             | Command::Ttl { .. }
             | Command::Keys
+            | Command::RewriteAof
             | Command::Type { .. }
             | Command::HashGet { .. }
             | Command::HashGetAll { .. }
@@ -368,7 +372,7 @@ fn now_millis() -> i64 {
 }
 
 /// Converts a moment to milliseconds since 1970.
-fn to_millis(moment: SystemTime) -> i64 {
+pub fn to_millis(moment: SystemTime) -> i64 {
     let since_1970 = moment.duration_since(UNIX_EPOCH).unwrap_or_default();
     since_1970.as_millis() as i64
 }
@@ -408,6 +412,8 @@ fn try_execute(command: Command, db: &Db) -> Result<Value> {
         Command::ListRange { key, start, stop } => bulk_array(db.list_range(&key, start, stop)?),
         Command::Increment { key, amount } => Value::Integer(db.increment(key, amount)?),
         Command::Keys => bulk_array(db.keys()),
+        // `Aof::execute` handles it, because it needs the file and not only the data.
+        Command::RewriteAof => bail!("ERR BGREWRITEAOF needs the append-only file"),
         Command::Type { key } => Value::SimpleString(db.type_name(&key).into()),
         Command::HashSet { key, fields } => Value::Integer(db.hash_set(key, fields)? as i64),
         Command::HashGet { key, field } => Value::BulkString(db.hash_get(&key, &field)?),

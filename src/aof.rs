@@ -1,9 +1,9 @@
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::Path;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use tracing::{error, info, warn};
 
 use crate::command::{Command, bulk_array, execute};
@@ -22,9 +22,12 @@ pub struct Aof {
 struct Log {
     /// `None` with `--appendonly no`: then nothing is saved.
     file: Option<File>,
+    path: PathBuf,
     fsync: Fsync,
     /// Whether something was written since the last fsync.
     unsynced: bool,
+    /// Whether a rewrite is running.
+    rewriting: bool,
 }
 
 impl Log {
@@ -90,6 +93,8 @@ impl Aof {
         Ok(Aof {
             log: Arc::new(Mutex::new(Log {
                 file: Some(file),
+                path: path.to_path_buf(),
+                rewriting: false,
                 fsync,
                 unsynced: false,
             })),
@@ -101,6 +106,8 @@ impl Aof {
         Aof {
             log: Arc::new(Mutex::new(Log {
                 file: None,
+                path: PathBuf::new(),
+                rewriting: false,
                 fsync: Fsync::No,
                 unsynced: false,
             })),
@@ -113,6 +120,14 @@ impl Aof {
 
     /// Runs a command and saves it if it changed something. Returns the reply.
     pub fn execute(&self, command: Command, raw: &[u8], db: &Db) -> Value {
+        if command == Command::RewriteAof {
+            return match self.start_rewrite(db) {
+                Ok(()) => {
+                    Value::SimpleString("Background append only file rewriting started".into())
+                }
+                Err(e) => Value::Error(e.to_string()),
+            };
+        }
         let entry = command.log_entry(raw);
         // Locked until the end, so commands are saved in exactly the order they ran.
         let mut log = self.lock();
@@ -154,6 +169,62 @@ impl Aof {
         {
             stop(e);
         }
+    }
+}
+/// `BGREWRITEAOF`: replaces the file with the shortest one that gives the same data.
+impl Aof {
+    /// Starts a rewrite in its own thread, so clients can keep working.
+    fn start_rewrite(&self, db: &Db) -> Result<()> {
+        let (commands, old_len) = self.begin_rewrite(db)?;
+        let aof = self.clone();
+        std::thread::spawn(move || {
+            match aof.finish_rewrite(commands, old_len) {
+                Ok(()) => info!("rewrote the append-only file"),
+                // The old file is still there and complete, so nothing is lost.
+                Err(e) => error!("cannot rewrite the append-only file: {e:#}"),
+            }
+            aof.lock().rewriting = false;
+        });
+        Ok(())
+    }
+
+    /// Step 1: copies the current data, and remembers how long the file is at this moment.
+    fn begin_rewrite(&self, db: &Db) -> Result<(Vec<Vec<Vec<u8>>>, u64)> {
+        let mut log = self.lock();
+        let Some(file) = &log.file else {
+            bail!("ERR the append-only file is turned off");
+        };
+        if log.rewriting {
+            bail!("ERR Background append only file rewriting already in progress");
+        }
+        let old_len = file.metadata()?.len();
+        log.rewriting = true;
+        // shortcut: clients wait while the data is copied, copy it in parts if it gets huge
+        Ok((db.dump(), old_len))
+    }
+
+    /// Step 2: writes the new file, adds what clients changed meanwhile, and swaps the files.
+    fn finish_rewrite(&self, commands: Vec<Vec<Vec<u8>>>, old_len: u64) -> Result<()> {
+        let path = self.lock().path.clone();
+        let new_path = path.with_extension("rewrite.aof");
+        let mut writer = BufWriter::new(File::create(&new_path)?);
+        for command in commands {
+            writer.write_all(&resp::serialize(&bulk_array(command)))?;
+        }
+        let mut new = writer.into_inner()?;
+        new.sync_data()?; // the slow part, while clients keep working
+
+        // From here on clients wait, so nothing can be added to the old file anymore.
+        let mut log = self.lock();
+        let mut old = File::open(&path)?;
+        old.seek(SeekFrom::Start(old_len))?;
+        std::io::copy(&mut old, &mut new)?;
+        new.sync_data()?;
+        new.try_lock()?;
+        std::fs::rename(&new_path, &path)?;
+        log.file = Some(new);
+        log.unsynced = false;
+        sync_folder(&path)
     }
 }
 
@@ -343,6 +414,51 @@ mod tests {
         sleep(Duration::from_millis(40));
         assert_eq!(server.1.remove_expired(&server.0, 10), 1);
         server.1.sync();
+    }
+    #[test]
+    fn a_rewrite_keeps_the_data_and_shrinks_the_file() {
+        let path = temp_file("rewrite");
+        let server = start(&path);
+        for _ in 0..100 {
+            run(&server, "INCR n");
+        }
+        for command in [
+            "RPUSH l a b c",
+            "HSET h f 1",
+            "SADD t x",
+            "SET long 1 EX 100",
+            "EXPIRE l 100",
+            "SET short 1 PX 1",
+        ] {
+            run(&server, command);
+        }
+        sleep(Duration::from_millis(5));
+        let old_size = std::fs::metadata(&path).unwrap().len();
+
+        let (commands, old_len) = server.1.begin_rewrite(&server.0).unwrap();
+        // Clients keep working while the new file is written.
+        run(&server, "INCR n");
+        run(&server, "RPUSH l d");
+        run(&server, "DEL t");
+        let again = run(&server, "BGREWRITEAOF");
+        assert!(matches!(again, Value::Error(_)), "{again:?}");
+        server.1.finish_rewrite(commands, old_len).unwrap();
+        run(&server, "HSET h g 2");
+        assert!(std::fs::metadata(&path).unwrap().len() < old_size / 4);
+        // The new file is locked too.
+        assert!(Aof::open(&path, Fsync::No, &Db::default()).is_err());
+        drop(server);
+
+        let server = start(&path);
+        assert_eq!(run(&server, "GET n"), bulk("101"));
+        let list = Value::Array(vec![bulk("a"), bulk("b"), bulk("c"), bulk("d")]);
+        assert_eq!(run(&server, "LRANGE l 0 -1"), list);
+        assert_eq!(run(&server, "TTL l"), Value::Integer(100));
+        assert_eq!(run(&server, "TTL long"), Value::Integer(100));
+        assert_eq!(run(&server, "HGET h f"), bulk("1"));
+        assert_eq!(run(&server, "HGET h g"), bulk("2"));
+        assert_eq!(run(&server, "EXISTS t short"), Value::Integer(0));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
