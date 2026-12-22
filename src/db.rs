@@ -80,6 +80,10 @@ struct Store {
     entries: HashMap<Vec<u8>, Entry>,
     /// Every key that has an expiry time, soonest first.
     deadlines: BTreeSet<(SystemTime, Vec<u8>)>,
+    /// Keys deleted because their time was up, until `take_expired` collects them.
+    expired: Vec<Vec<u8>>,
+    /// While the saved file is loading, nothing expires.
+    loading: bool,
 }
 
 impl Store {
@@ -102,8 +106,9 @@ impl Store {
     /// Lazy expiry: returns the entry, but deletes it first if its time is up.
     fn get(&mut self, key: &[u8]) -> Option<&mut Entry> {
         let expires_at = self.entries.get(key)?.expires_at;
-        if expires_at.is_some_and(|at| at <= SystemTime::now()) {
+        if !self.loading && expires_at.is_some_and(|at| at <= SystemTime::now()) {
             self.remove(key);
+            self.expired.push(key.to_vec());
         }
         self.entries.get_mut(key)
     }
@@ -237,12 +242,22 @@ impl Db {
             }
             let key = key.clone();
             store.remove(&key);
+            store.expired.push(key);
             removed += 1;
         }
         removed
     }
-}
 
+    /// Returns the keys that expired since the last call.
+    pub fn take_expired(&self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.lock().expired)
+    }
+
+    /// Turns expiry off while the saved file is loading, and on again afterwards.
+    pub fn set_loading(&self, loading: bool) {
+        self.lock().loading = loading;
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

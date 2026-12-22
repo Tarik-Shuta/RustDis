@@ -2,8 +2,7 @@ use anyhow::{Result, bail};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::db::{Db, End, parse_integer};
-use crate::resp::Value;
-
+use crate::resp::{Value, serialize};
 /// Every command name we know, to tell a wrong number of arguments from an unknown command.
 const COMMANDS: &[&[u8]] = &[
     b"PING",
@@ -278,6 +277,60 @@ impl Command {
     }
 }
 
+impl Command {
+    /// Returns the bytes to save in the append-only file, or `None` if the command only reads.
+    /// `raw` is the command exactly as the client sent it.
+    pub fn log_entry(&self, raw: &[u8]) -> Option<Vec<u8>> {
+        match self {
+            // "10 seconds from now" would start again after a restart, so save the exact moment.
+            Command::Set {
+                key,
+                value,
+                expires_at: Some(at),
+            } => {
+                let at = to_millis(*at).to_string().into_bytes();
+                let args = vec![
+                    b"SET".to_vec(),
+                    key.clone(),
+                    value.clone(),
+                    b"PXAT".to_vec(),
+                    at,
+                ];
+                Some(serialize(&bulk_array(args)))
+            }
+            Command::Expire { key, expires_at } => {
+                let at = to_millis(*expires_at).to_string().into_bytes();
+                let args = vec![b"PEXPIREAT".to_vec(), key.clone(), at];
+                Some(serialize(&bulk_array(args)))
+            }
+            Command::Set { .. }
+            | Command::Del { .. }
+            | Command::Persist { .. }
+            | Command::Increment { .. }
+            | Command::HashSet { .. }
+            | Command::HashDel { .. }
+            | Command::SetAdd { .. }
+            | Command::SetRemove { .. }
+            | Command::Push { .. }
+            | Command::Pop { .. } => Some(raw.to_vec()),
+            // No `_` here: a new command won't compile until you decide which side it's on.
+            Command::Ping { .. }
+            | Command::Echo { .. }
+            | Command::Get { .. }
+            | Command::Exists { .. }
+            | Command::Ttl { .. }
+            | Command::Keys
+            | Command::Type { .. }
+            | Command::HashGet { .. }
+            | Command::HashGetAll { .. }
+            | Command::SetMembers { .. }
+            | Command::SetContains { .. }
+            | Command::ListLen { .. }
+            | Command::ListRange { .. } => None,
+        }
+    }
+}
+
 /// Turns the array of bulk strings a client sends into a plain list of byte strings.
 fn into_args(value: Value) -> Result<Vec<Vec<u8>>> {
     let Value::Array(items) = value else {
@@ -372,7 +425,8 @@ fn try_execute(command: Command, db: &Db) -> Result<Value> {
     Ok(reply)
 }
 
-fn bulk_array(items: Vec<Vec<u8>>) -> Value {
+/// Builds an array of bulk strings, the shape of both a list reply and a command.
+pub fn bulk_array(items: Vec<Vec<u8>>) -> Value {
     Value::Array(
         items
             .into_iter()
