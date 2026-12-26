@@ -189,6 +189,19 @@ fn many_commands_can_arrive_at_once() {
     expect(&mut socket, &replies);
 }
 #[test]
+fn many_big_replies_arrive_complete() {
+    let server = Server::start(&empty_folder("big"));
+    let text = "x".repeat(10_000);
+    let _: () = server.connect().set("big", &text).unwrap();
+    let mut socket = server.connect_raw();
+    let commands = "*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n".repeat(100);
+    socket.write_all(commands.as_bytes()).unwrap();
+    socket.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
+    let replies = format!("$10000\r\n{text}\r\n").repeat(100);
+    expect(&mut socket, &format!("{replies}+PONG\r\n"));
+}
+
+#[test]
 fn too_many_clients_do_not_stop_the_server() {
     // A server that may only have 20 files open. Every connection counts as one.
     let mut command = Command::new("sh");

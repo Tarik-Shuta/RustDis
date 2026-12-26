@@ -12,6 +12,9 @@ use crate::options::{Fsync, Options};
 use crate::pubsub::{PubSub, Subscriber};
 use crate::resp::{self, Value};
 
+/// Send the collected replies when they reach this many bytes, so they can't fill the memory.
+const MAX_REPLIES: usize = 64 * 1024;
+
 /// Loads the saved data, then serves every client in its own task
 pub async fn run(options: Options) -> anyhow::Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", options.port)).await?;
@@ -105,28 +108,36 @@ async fn handle_client(
             }
         }
         // One read can hold half a command, exactly one, or several (pipelining).
-        loop {
+        // Collect the replies, to send them all at once.
+        let mut replies = Vec::new();
+        let result = loop {
             match resp::parse(&buf) {
                 Ok(Some((value, used))) => {
                     let raw = buf.split_to(used);
-                    let replies = match Command::from_value(value) {
+                    let new_replies = match Command::from_value(value) {
                         Ok(command) => match subscriber.execute(&command) {
                             Some(replies) => replies,
                             None => vec![aof.execute(command, &raw, &db)],
                         },
                         Err(e) => vec![Value::Error(e.to_string())],
                     };
-                    for reply in replies {
-                        socket.write_all(&resp::serialize(&reply)).await?;
+                    for reply in new_replies {
+                        resp::write_value(&reply, &mut replies);
+                    }
+                    if replies.len() >= MAX_REPLIES {
+                        socket.write_all(&replies).await?;
+                        replies.clear();
                     }
                 }
-                Ok(None) => break,
+                Ok(None) => break Ok(()),
                 Err(e) => {
                     let reply = Value::Error(format!("ERR {e}"));
-                    socket.write_all(&resp::serialize(&reply)).await?;
-                    return Err(e);
+                    resp::write_value(&reply, &mut replies);
+                    break Err(e);
                 }
             }
-        }
+        };
+        socket.write_all(&replies).await?;
+        result?;
     }
 }

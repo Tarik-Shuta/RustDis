@@ -90,7 +90,8 @@ pub fn serialize(value: &Value) -> Vec<u8> {
     out
 }
 
-fn write_value(value: &Value, out: &mut Vec<u8>) {
+/// Adds the bytes of a value to the end of `out`.
+pub fn write_value(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::SimpleString(s) => out.extend_from_slice(format!("+{s}\r\n").as_bytes()),
         Value::Error(msg) => {
