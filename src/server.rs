@@ -37,7 +37,15 @@ pub async fn run(options: Options) -> anyhow::Result<()> {
     let pubsub = PubSub::default();
 
     loop {
-        let (socket, addr) = listener.accept().await?;
+        let (socket, addr) = match listener.accept().await {
+            Ok(client) => client,
+            Err(e) => {
+                // For example too many open files. The connected clients must keep working.
+                error!("cannot accept a client: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
         info!("client connected from {addr}");
         let subscriber = pubsub.connect();
         let db = db.clone();

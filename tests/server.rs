@@ -188,6 +188,27 @@ fn many_commands_can_arrive_at_once() {
     let replies: String = (1..=100).map(|n| format!(":{n}\r\n")).collect();
     expect(&mut socket, &replies);
 }
+#[test]
+fn too_many_clients_do_not_stop_the_server() {
+    // A server that may only have 20 files open. Every connection counts as one.
+    let mut command = Command::new("sh");
+    command.args(["-c", "ulimit -n 20; exec \"$0\" --port 0 --dir \"$1\""]);
+    command.arg(env!("CARGO_BIN_EXE_rustdis"));
+    command.arg(empty_folder("limit"));
+    let server = Server::run(command);
+
+    let mut first = server.connect_raw();
+    let others: Vec<TcpStream> = (0..30).map(|_| server.connect_raw()).collect();
+    std::thread::sleep(Duration::from_millis(200));
+    first.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
+    expect(&mut first, "+PONG\r\n");
+
+    // When the others leave, new clients are welcome again.
+    drop(others);
+    let mut next = server.connect_raw();
+    next.write_all(b"*1\r\n$4\r\nPING\r\n").unwrap();
+    expect(&mut next, "+PONG\r\n");
+}
 
 #[test]
 fn garbage_only_disconnects_the_client_that_sent_it() {
