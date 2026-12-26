@@ -125,6 +125,7 @@ async fn handle_client(
                         resp::write_value(&reply, &mut replies);
                     }
                     if replies.len() >= MAX_REPLIES {
+                        aof.flush();
                         socket.write_all(&replies).await?;
                         replies.clear();
                     }
@@ -137,6 +138,8 @@ async fn handle_client(
                 }
             }
         };
+        // First the file, then the replies: "OK" means that the command is saved.
+        aof.flush();
         socket.write_all(&replies).await?;
         result?;
     }

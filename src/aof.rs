@@ -24,6 +24,8 @@ struct Log {
     file: Option<File>,
     path: PathBuf,
     fsync: Fsync,
+    /// Entries that still have to be written to the file.
+    pending: Vec<u8>,
     /// Whether something was written since the last fsync.
     unsynced: bool,
     /// Whether a rewrite is running.
@@ -31,15 +33,11 @@ struct Log {
 }
 
 impl Log {
-    /// Adds an entry to the end of the file.
+    /// Adds an entry. It reaches the file at the next `flush`.
     fn append(&mut self, entry: &[u8]) {
-        let Some(file) = &mut self.file else {
-            return;
-        };
-        if let Err(e) = file.write_all(entry) {
-            stop(e);
+        if self.file.is_some() {
+            self.pending.extend_from_slice(entry);
         }
-        self.unsynced = true;
     }
 
     /// Adds a `DEL` for every key that expired.
@@ -50,12 +48,19 @@ impl Log {
         }
     }
 
-    /// With `--appendfsync always`, waits until everything written is really on the disk.
-    fn sync_if_always(&mut self) {
-        if self.fsync == Fsync::Always
-            && self.unsynced
-            && let Some(file) = &self.file
-        {
+    /// Writes everything that is waiting to the file, in one go.
+    /// With `--appendfsync always`, also waits until it is really on the disk.
+    fn flush(&mut self) {
+        let Some(file) = &mut self.file else {
+            return;
+        };
+        if !self.pending.is_empty() {
+            if let Err(e) = file.write_all(&std::mem::take(&mut self.pending)) {
+                stop(e);
+            }
+            self.unsynced = true;
+        }
+        if self.fsync == Fsync::Always && self.unsynced {
             // shortcut: this blocks a tokio thread, give the file its own thread if `always` gets slow
             if let Err(e) = file.sync_data() {
                 stop(e);
@@ -97,6 +102,7 @@ impl Aof {
                 rewriting: false,
                 fsync,
                 unsynced: false,
+                pending: Vec::new(),
             })),
         })
     }
@@ -110,6 +116,7 @@ impl Aof {
                 rewriting: false,
                 fsync: Fsync::No,
                 unsynced: false,
+                pending: Vec::new(),
             })),
         }
     }
@@ -119,6 +126,7 @@ impl Aof {
     }
 
     /// Runs a command and saves it if it changed something. Returns the reply.
+    /// Call `flush` before sending the reply: until then the command isn't in the file yet.
     pub fn execute(&self, command: Command, raw: &[u8], db: &Db) -> Value {
         if command == Command::RewriteAof {
             return match self.start_rewrite(db) {
@@ -140,8 +148,12 @@ impl Aof {
         {
             log.append(&entry);
         }
-        log.sync_if_always();
         reply
+    }
+
+    /// Writes the saved commands to the file.
+    pub fn flush(&self) {
+        self.lock().flush();
     }
 
     /// Deletes up to `limit` expired keys and returns how many it deleted.
@@ -149,7 +161,7 @@ impl Aof {
         let mut log = self.lock();
         let removed = db.remove_expired(limit);
         log.append_expired(db);
-        log.sync_if_always();
+        log.flush();
         removed
     }
 
@@ -157,6 +169,7 @@ impl Aof {
     pub fn sync(&self) {
         let file = {
             let mut log = self.lock();
+            log.flush();
             if !log.unsynced {
                 return;
             }
@@ -191,6 +204,7 @@ impl Aof {
     /// Step 1: copies the current data, and remembers how long the file is at this moment.
     fn begin_rewrite(&self, db: &Db) -> Result<(Vec<Vec<Vec<u8>>>, u64)> {
         let mut log = self.lock();
+        log.flush(); // or these commands would end up in the new file twice
         let Some(file) = &log.file else {
             bail!("ERR the append-only file is turned off");
         };
@@ -216,6 +230,7 @@ impl Aof {
 
         // From here on clients wait, so nothing can be added to the old file anymore.
         let mut log = self.lock();
+        log.flush();
         let mut old = File::open(&path)?;
         old.seek(SeekFrom::Start(old_len))?;
         std::io::copy(&mut old, &mut new)?;
@@ -287,7 +302,9 @@ mod tests {
         let args = text.split(' ').map(|word| word.into()).collect();
         let request = bulk_array(args);
         let raw = resp::serialize(&request);
-        aof.execute(Command::from_value(request).unwrap(), &raw, db)
+        let reply = aof.execute(Command::from_value(request).unwrap(), &raw, db);
+        aof.flush();
+        reply
     }
 
     fn bulk(text: &str) -> Value {
@@ -458,6 +475,22 @@ mod tests {
         assert_eq!(run(&server, "HGET h f"), bulk("1"));
         assert_eq!(run(&server, "HGET h g"), bulk("2"));
         assert_eq!(run(&server, "EXISTS t short"), Value::Integer(0));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_rewrite_does_not_save_waiting_commands_twice() {
+        let path = temp_file("waiting");
+        let (db, aof) = start(&path);
+        let raw = b"*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n";
+        let (request, _) = resp::parse(raw).unwrap().unwrap();
+        // Not flushed yet, so it's still waiting when the rewrite starts.
+        aof.execute(Command::from_value(request).unwrap(), raw, &db);
+        let (commands, old_len) = aof.begin_rewrite(&db).unwrap();
+        aof.finish_rewrite(commands, old_len).unwrap();
+        drop((db, aof));
+
+        assert_eq!(run(&start(&path), "GET n"), bulk("1"));
         std::fs::remove_file(path).unwrap();
     }
 

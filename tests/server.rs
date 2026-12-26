@@ -202,6 +202,22 @@ fn many_big_replies_arrive_complete() {
 }
 
 #[test]
+fn a_reply_means_the_command_is_saved() {
+    let folder = empty_folder("saved");
+    let server = Server::start(&folder);
+    let mut socket = server.connect_raw();
+    let commands = "*2\r\n$4\r\nINCR\r\n$1\r\nn\r\n".repeat(100);
+    socket.write_all(commands.as_bytes()).unwrap();
+    let replies: String = (1..=100).map(|n| format!(":{n}\r\n")).collect();
+    expect(&mut socket, &replies);
+    drop(server); // killed right after the last reply
+
+    let server = Server::start(&folder);
+    let n: i64 = server.connect().get("n").unwrap();
+    assert_eq!(n, 100);
+}
+
+#[test]
 fn too_many_clients_do_not_stop_the_server() {
     // A server that may only have 20 files open. Every connection counts as one.
     let mut command = Command::new("sh");
