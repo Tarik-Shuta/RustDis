@@ -293,7 +293,8 @@ mod tests {
     /// Starts a "server": an empty database, filled from the file.
     fn start(path: &Path) -> (Db, Aof) {
         let db = Db::default();
-        let aof = Aof::open(path, Fsync::Always, &db).unwrap();
+        // Without fsync, or a slow disk could make short expiry times run out too early.
+        let aof = Aof::open(path, Fsync::No, &db).unwrap();
         (db, aof)
     }
 
@@ -314,7 +315,8 @@ mod tests {
     #[test]
     fn every_type_survives_a_restart() {
         let path = temp_file("types");
-        let server = start(&path);
+        let db = Db::default();
+        let server = (db.clone(), Aof::open(&path, Fsync::Always, &db).unwrap());
         for command in [
             "SET s old",
             "SET s new",
