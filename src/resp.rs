@@ -12,6 +12,8 @@ pub enum Value {
 /// Protection against attacks, no more than 512MB
 const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
 const MAX_DEPTH: usize = 32;
+/// The longest line we wait for. Lines are short; long texts are sent as bulk strings.
+const MAX_LINE_LEN: usize = 64 * 1024;
 
 pub fn parse(buf: &[u8]) -> Result<Option<(Value, usize)>> {
     parse_at_depth(buf, 0)
@@ -26,6 +28,9 @@ fn parse_at_depth(buf: &[u8], depth: usize) -> Result<Option<(Value, usize)>> {
         return Ok(None);
     };
     let Some((line, line_len)) = read_line(buf) else {
+        if buf.len() > MAX_LINE_LEN {
+            bail!("Protocol error: line too long");
+        }
         return Ok(None);
     };
 
@@ -179,6 +184,13 @@ mod tests {
             parse(&input[used..]).unwrap(),
             Some((Value::SimpleString("B".into()), 4))
         );
+    }
+
+    #[test]
+    fn a_line_that_never_ends_is_an_error() {
+        let endless = vec![b'+'; MAX_LINE_LEN + 1];
+        assert_eq!(parse(&endless[1..]).unwrap(), None); // the end may still arrive
+        assert!(parse(&endless).is_err());
     }
 
     #[test]
