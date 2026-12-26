@@ -106,9 +106,10 @@ This is a learning project, not a replacement for Redis. It has no replication, 
 
 ## What I learned
 
-- **Batching is where the speed comes from.** Sending pipelined replies together more than doubled `GET` throughput (444k to 998k ops/s), and batching AOF writes jumped `SET` from 93k to 307k ops/s—putting it in the same ballpark as Valkey on a multi-core benchmark.
-- **Durability is mostly about ordering.** Putting a single lock around the data, appending to the AOF before sending `OK`, and trimming partial commands on replay guarantees crash recovery matches the exact order commands ran—even though it trades away some multi-core scaling.
-- **Protocols and edge cases matter as much as data structures.** Getting `redis-cli` and real client libraries to work meant handling RESP framing, pipelining, both lazy and active key expiration, and disconnecting slow Pub/Sub subscribers before their queues eat all the memory.
+- **Many small writes are slow.** Every write to a file or socket is a system call, and those cost time. Writing once per batch instead of once per command made `SET` more than 3 times faster.
+- **The order matters when saving data.** The server writes a command to the file first and only then replies `OK`. That way, a crash can't lose a command that the client thinks is saved.
+- **Network data arrives in pieces.** One read can contain half a command or several commands. The parser waits until a command is complete before running it.
+
 
 ## License
 
